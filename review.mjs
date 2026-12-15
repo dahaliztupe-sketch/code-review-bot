@@ -200,11 +200,25 @@ async function gemini(text) {
   const delays = [4000, 12000, 25000];
   let last = '';
   for (let attempt = 0; attempt <= delays.length; attempt++) {
-    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-      body: payload,
-    });
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), 90000);
+    let res;
+    try {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+        body: payload,
+        signal: ctl.signal,
+      });
+    } catch (e) {
+      clearTimeout(timer);
+      last = `request failed: ${String(e.message || e).slice(0, 120)}`;
+      if (attempt === delays.length) break;
+      console.log(`Gemini request error on attempt ${attempt + 1}; retrying in ${delays[attempt] / 1000}s`);
+      await sleep(delays[attempt]);
+      continue;
+    }
+    clearTimeout(timer);
     const body = await res.text();
     if (res.ok) {
       const j = JSON.parse(body);
