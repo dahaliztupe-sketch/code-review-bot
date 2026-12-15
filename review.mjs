@@ -341,10 +341,17 @@ async function main() {
   let raw;
   try { raw = await gemini(text); }
   catch (e) {
-    // The review did not happen. Say so instead of reporting a clean run.
-    console.log(`model call failed: ${String(e.message).slice(0, 250)}`);
-    console.log('::error::AI review did not run: the model call failed.');
-    process.exit(1);
+    // A review that could not run is not a defect in the pull request. The job
+    // must stay green so a red check never blocks a merge; the log and the step
+    // summary say plainly that this PR was not reviewed and why.
+    const why = String(e.message).slice(0, 250);
+    console.log(`review skipped: the model call failed (${why})`);
+    console.log('::warning title=AI review skipped::The model call failed, so this pull request was NOT reviewed. Nothing about the diff was checked. See the log for the model errors.');
+    if (env.GITHUB_STEP_SUMMARY) {
+      const fs = await import('node:fs');
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### AI review skipped\nThe model call failed, so this pull request was **not** reviewed.\n\n\`${why}\`\n`);
+    }
+    return;
   }
 
   const parsed = parseFindings(raw);
@@ -378,4 +385,10 @@ async function main() {
   }
 }
 
-main().catch((e) => { console.error(String(e.stack || e)); process.exit(1); });
+main().catch((e) => {
+  // Exit non-zero only for a defect in this script or its wiring, and even then
+  // the workflow marks the step continue-on-error so the PR is never blocked.
+  console.error(String(e.stack || e));
+  console.log('::error title=AI review crashed::The reviewer itself failed; this pull request was not reviewed.');
+  process.exit(1);
+});
