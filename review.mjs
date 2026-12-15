@@ -23,7 +23,9 @@
 
 const env = process.env;
 const API = 'https://api.github.com';
-const MODEL = env.GEMINI_MODEL || 'gemini-4-hydrogen';
+const MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || 'gemini-4-hydrogen,gemini-4-flash,gemini-2.5-flash')
+  .split(',').map((m) => m.trim()).filter(Boolean);
+let MODEL = MODELS[0];
 const MAX_FILES = Number(env.MAX_FILES || 5);
 const MAX_COMMENTS = Number(env.MAX_COMMENTS || 5);
 const MAX_FILE_CHARS = Number(env.MAX_FILE_CHARS || 45000);
@@ -190,21 +192,21 @@ export function verify(items, files) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function gemini(text) {
+async function callModel(model, text) {
   const payload = JSON.stringify({
     contents: [{ role: 'user', parts: [{ text }] }],
     generationConfig: { temperature: 0.15, maxOutputTokens: 4096, responseMimeType: 'application/json' },
   });
-  // 503 = model overloaded, 429 = quota/rate. Both are worth one more try; a
-  // quota error is not worth four.
-  const delays = [4000, 12000, 25000];
+  // 503 = overloaded, 429 = quota/rate. Worth one more try; a quota error is not
+  // worth four. A hung request must not stall the job.
+  const delays = [5000, 15000];
   let last = '';
   for (let attempt = 0; attempt <= delays.length; attempt++) {
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 90000);
     let res;
     try {
-      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+      res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
         body: payload,
@@ -214,7 +216,7 @@ async function gemini(text) {
       clearTimeout(timer);
       last = `request failed: ${String(e.message || e).slice(0, 120)}`;
       if (attempt === delays.length) break;
-      console.log(`Gemini request error on attempt ${attempt + 1}; retrying in ${delays[attempt] / 1000}s`);
+      console.log(`${model}: request error on attempt ${attempt + 1}; retrying`);
       await sleep(delays[attempt]);
       continue;
     }
@@ -224,14 +226,45 @@ async function gemini(text) {
       const j = JSON.parse(body);
       return (j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
     }
-    last = `${res.status} ${body.slice(0, 200)}`;
+    last = `${res.status} ${body.slice(0, 160)}`;
     const retryable = res.status === 503 || res.status === 500 || res.status === 429;
-    if (!retryable || attempt === delays.length) break;
+    if (!retryable) break;
     if (res.status === 429 && attempt >= 1) break;
-    console.log(`Gemini ${res.status} on attempt ${attempt + 1}; retrying in ${delays[attempt] / 1000}s`);
+    if (attempt === delays.length) break;
+    console.log(`${model}: ${res.status} on attempt ${attempt + 1}; retrying in ${delays[attempt] / 1000}s`);
     await sleep(delays[attempt]);
   }
-  throw new Error(`Gemini ${MODEL} -> ${last}`);
+  throw new Error(`${model} -> ${last}`);
+}
+
+// Try each configured model in order and keep the first answer. The model that
+// answered is logged and named in the review, so a silent switch is impossible.
+async function gemini(text) {
+  const errors = [];
+  for (const model of MODELS) {
+    try {
+      const out = await callModel(model, text);
+      MODEL = model;
+      if (errors.length) console.log(`used ${model} after ${errors.length} failed model(s)`);
+      return out;
+    } catch (e) {
+      errors.push(String(e.message).slice(0, 200));
+      console.log(`model failed: ${String(e.message).slice(0, 200)}`);
+    }
+  }
+  // Nothing answered. Ask the API which models this key can actually use, so the
+  // log says what to set instead of leaving a guess.
+  try {
+    const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=50', {
+      headers: { 'x-goog-api-key': env.GEMINI_API_KEY },
+    });
+    const j = await r.json();
+    const names = (j.models || []).map((m) => String(m.name || '').replace('models/', '')).filter(Boolean);
+    console.log(`available models for this key: ${names.join(', ') || '(none listed)'}`);
+  } catch (e) {
+    console.log(`could not list models: ${String(e.message).slice(0, 120)}`);
+  }
+  throw new Error(errors.join(' | '));
 }
 
 function reviewBody(kept, meta, stats) {
