@@ -188,19 +188,36 @@ export function verify(items, files) {
   return { kept: out, dropped };
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 async function gemini(text) {
-  const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
-    body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text }] }],
-      generationConfig: { temperature: 0.15, maxOutputTokens: 4096, responseMimeType: 'application/json' },
-    }),
+  const payload = JSON.stringify({
+    contents: [{ role: 'user', parts: [{ text }] }],
+    generationConfig: { temperature: 0.15, maxOutputTokens: 4096, responseMimeType: 'application/json' },
   });
-  const body = await res.text();
-  if (!res.ok) throw new Error(`Gemini ${MODEL} -> ${res.status} ${body.slice(0, 300)}`);
-  const j = JSON.parse(body);
-  return (j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+  // 503 = model overloaded, 429 = quota/rate. Both are worth one more try; a
+  // quota error is not worth four.
+  const delays = [4000, 12000, 25000];
+  let last = '';
+  for (let attempt = 0; attempt <= delays.length; attempt++) {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
+      body: payload,
+    });
+    const body = await res.text();
+    if (res.ok) {
+      const j = JSON.parse(body);
+      return (j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
+    }
+    last = `${res.status} ${body.slice(0, 200)}`;
+    const retryable = res.status === 503 || res.status === 500 || res.status === 429;
+    if (!retryable || attempt === delays.length) break;
+    if (res.status === 429 && attempt >= 1) break;
+    console.log(`Gemini ${res.status} on attempt ${attempt + 1}; retrying in ${delays[attempt] / 1000}s`);
+    await sleep(delays[attempt]);
+  }
+  throw new Error(`Gemini ${MODEL} -> ${last}`);
 }
 
 function reviewBody(kept, meta, stats) {
@@ -266,7 +283,12 @@ async function main() {
 
   let raw;
   try { raw = await gemini(text); }
-  catch (e) { console.log(`model call failed: ${String(e.message).slice(0, 250)}`); process.exitCode = 0; return; }
+  catch (e) {
+    // The review did not happen. Say so instead of reporting a clean run.
+    console.log(`model call failed: ${String(e.message).slice(0, 250)}`);
+    console.log('::error::AI review did not run: the model call failed.');
+    process.exit(1);
+  }
 
   const parsed = parseFindings(raw);
   if (!parsed.ok) console.log(`unparsable output: ${parsed.reason}`);
