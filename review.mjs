@@ -23,8 +23,14 @@
 
 const env = process.env;
 const API = 'https://api.github.com';
-const MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || 'gemini-4-hydrogen,gemini-4-flash,gemini-2.5-flash')
-  .split(',').map((m) => m.trim()).filter(Boolean);
+// The list from the env comes first; these are appended as a last resort and were
+// read from the key's own ListModels output, not from memory. Unknown ids just 404
+// and the next one is tried.
+const ENV_MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || '').split(',').map((m) => m.trim()).filter(Boolean);
+const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash'];
+const MODELS = [...new Set([...ENV_MODELS, ...FALLBACK_MODELS])];
+const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 5);
+let modelCalls = 0;
 let MODEL = MODELS[0];
 const MAX_FILES = Number(env.MAX_FILES || 5);
 const MAX_COMMENTS = Number(env.MAX_COMMENTS || 5);
@@ -202,6 +208,10 @@ async function callModel(model, text) {
   const delays = [5000, 15000];
   let last = '';
   for (let attempt = 0; attempt <= delays.length; attempt++) {
+    // A hard ceiling on requests per run: the free tier is small and a retry storm
+    // spends the whole day's quota in one PR.
+    if (modelCalls >= MAX_MODEL_CALLS) throw new Error(`${model} -> skipped: attempt budget (${MAX_MODEL_CALLS}) reached`);
+    modelCalls++;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 90000);
     let res;
