@@ -85,6 +85,25 @@ export function addedLines(patch) {
   return added;
 }
 
+
+// Old-side line numbers of the lines a patch removes. In a fix commit those are
+// the buggy lines, so reviewing the pre-fix file with this set as "added" asks
+// the same question the reviewer would have asked when the bug was introduced.
+export function removedLines(patch) {
+  const removed = new Set();
+  let oldLine = 0;
+  for (const raw of String(patch || '').split('\n')) {
+    const h = raw.match(/^@@ -(\d+)(?:,\d+)? \+\d+(?:,\d+)? @@/);
+    if (h) { oldLine = Number(h[1]); continue; }
+    if (raw.startsWith('+++') || raw.startsWith('---')) continue;
+    if (raw.startsWith('-')) { removed.add(oldLine); oldLine++; }
+    else if (raw.startsWith('+')) { /* new side */ }
+    else if (raw.startsWith('\\')) { /* marker */ }
+    else { oldLine++; }
+  }
+  return removed;
+}
+
 export function numbered(content) {
   return String(content).split('\n').map((l, i) => `${i + 1}\t${l}`).join('\n');
 }
@@ -286,7 +305,69 @@ function reviewBody(kept, meta, stats) {
   return `${head}\n${kept.length} verified finding(s). ${stats.dropped} candidate(s) discarded by verification (evidence not in file, line not added, no counter-argument).\n\n${lines.join('\n')}\n\n_Rules: ${meta.rulesPath || 'none'}. Verification is literal: the quoted evidence must exist in the file and the line must be added by this PR._`;
 }
 
+
+async function bench() {
+  const repo = env.GITHUB_REPOSITORY;
+  const prs = (env.BENCH_PRS || '').split(',').map((x) => Number(x.trim())).filter(Boolean);
+  const out = [];
+  for (const pr of prs) {
+    let pull, changed;
+    try {
+      pull = await gh(`/repos/${repo}/pulls/${pr}`);
+      changed = await gh(`/repos/${repo}/pulls/${pr}/files?per_page=100`);
+    } catch (e) {
+      out.push({ pr, error: String(e.message).slice(0, 120) });
+      continue;
+    }
+    const base = pull.base.sha;
+    const files = [];
+    for (const f of changed) {
+      if (!f.patch || !f.filename || SKIP.some((re) => re.test(f.filename))) continue;
+      const removed = removedLines(f.patch);
+      if (!removed.size) continue;
+      try {
+        const c = await gh(`/repos/${repo}/contents/${encodeURI(f.filename)}?ref=${base}`);
+        const content = Buffer.from(c.content, 'base64').toString('utf8').slice(0, MAX_FILE_CHARS);
+        files.push({ filename: f.filename, status: 'modified', additions: removed.size, deletions: 0, content, added: removed, text: numbered(content) });
+      } catch { /* file gone at base */ }
+    }
+    if (!files.length) { out.push({ pr, title: pull.title, files: 0, findings: [] }); continue; }
+    let rules = '';
+    try {
+      const r = await gh(`/repos/${repo}/contents/.review/rules.md?ref=${base}`);
+      rules = Buffer.from(r.content, 'base64').toString('utf8').slice(0, 6000);
+    } catch { rules = ''; }
+    const meta = { repo, title: pull.title, body: '', rules, rulesPath: rules ? '.review/rules.md' : null };
+    const text = buildPrompt(files, meta);
+    let raw;
+    try { raw = await gemini(text); } catch (e) {
+      out.push({ pr, title: pull.title, files: files.length, error: String(e.message).slice(0, 200) });
+      break; // quota or outage: stop the whole benchmark rather than burn the day
+    }
+    const parsed = parseFindings(raw);
+    const v = verify(parsed.items, files);
+    out.push({
+      pr,
+      title: pull.title,
+      fix_files: changed.length,
+      reviewed: files.map((f) => f.filename),
+      model: MODEL,
+      findings: v.kept.map((k) => ({ file: k.file, line: k.line, type: k.failure_type, title: k.title })),
+      dropped: v.dropped.length,
+      parsed: parsed.ok,
+    });
+  }
+  const summary = JSON.stringify(out, null, 2);
+  console.log(summary);
+  if (env.GITHUB_STEP_SUMMARY) {
+    const fs = await import('node:fs');
+    const total = out.reduce((n, o) => n + (o.findings ? o.findings.length : 0), 0);
+    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### Recall benchmark\nPRs: ${out.length}, findings: ${total}\n\n\`\`\`json\n${summary.slice(0, 60000)}\n\`\`\`\n`);
+  }
+}
+
 async function main() {
+  if (env.BENCH_PRS) return bench();
   if (env.SELFTEST === '1') {
     const patch = '@@ -1,3 +1,4 @@\n ctx\n-old\n+new one\n+new two\n ctx2';
     const added = [...addedLines(patch)].sort((a, b) => a - b);
