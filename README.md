@@ -134,6 +134,38 @@ samples** and they are excluded from every number below.
   line that is not in the file, or a line the PR did not add, is discarded), the
   absence of noise on clean diffs, and that a real finding does reach the PR.
 
+### Recall benchmark: the same fix commits, replayed
+
+The fix commits above repair real defects. To ask "would this have caught them when
+they were written?", the benchmark replays each one backwards: the file is fetched
+at the fix's parent commit, and the lines the fix removed are presented as lines the
+pull request added. Same prompt, same verification gate, nothing posted. Workflow:
+`.github/workflows/ai-recall-bench.yml` (`BENCH_PRS` in the engine).
+
+| Outcome | PRs | Result |
+| --- | --- | --- |
+| Reviewed, valid answer | 10 | 0 findings, 0 dropped: **recall 0/10** |
+| No files fetched (`files: 0`) | 3 (#743, #735, #733) | written as `findings: []`, indistinguishable from a clean review |
+| Answer was not valid JSON (`parsed: false`) | 1 (#742) | written as `findings: []` |
+| Model-call budget reached (24 files) | 1 (#744) | no review |
+
+Zero findings and zero dropped: the model itself returned `[]`. The gate never
+discarded a candidate, so this zero belongs to the model, not to the gate.
+
+What those 15 fixes repair: a provider error message reaching the client (#747,
+#750, #744, #753), a rate limiter keyed on an address the client supplies (#746),
+unbounded numeric query parameters (#739), an action decision returning its reason
+instead of a code (#752, #751), one price row overwriting another (#741), a budget
+snapshot resolving the wrong cap (#742), a delegation charged once instead of per
+agent (#757), a Stripe failure leaking through the portal (#749), an ingest
+spending a day of embedding quota before being bounded (#743), a delegation stream
+readable by anyone with the id (#735), a PDF checked by its name instead of its
+header bytes (#733).
+
+Five of the fifteen runs produced no measurement at all, and three of those are
+written down as a clean review. That is a measurement bug, and it is the first
+thing to fix before any recall number here is trusted.
+
 ## Known limits
 
 - **Private repositories have a shared, small Actions budget.** On GitHub Free the
