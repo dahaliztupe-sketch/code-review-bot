@@ -27,9 +27,9 @@ const API = 'https://api.github.com';
 // read from the key's own ListModels output, not from memory. Unknown ids just 404
 // and the next one is tried.
 const ENV_MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || '').split(',').map((m) => m.trim()).filter(Boolean);
-const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash'];
+const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 const MODELS = [...new Set([...ENV_MODELS, ...FALLBACK_MODELS])];
-const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 5);
+const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 8);
 let modelCalls = 0;
 let MODEL = MODELS[0];
 const MAX_FILES = Number(env.MAX_FILES || 5);
