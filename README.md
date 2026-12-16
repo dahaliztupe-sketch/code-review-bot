@@ -95,6 +95,21 @@ Checks the diff line mapping and the verification gate without any network call.
 Real numbers from running this on the repositories it is meant to review. No
 projections.
 
+### Does it post at all?
+
+Two draft pull requests carried deliberate money-path defects. Both were reviewed
+and both got inline comments on the right lines, with no false candidates:
+
+| Fixture PR | Model | Posted |
+| --- | --- | --- |
+| #688 — credit deduction with no ledger entry, plus a failed wallet read falling back to a free balance | gemini-4-hydrogen | 2 inline comments, both real |
+| #756 — the same wallet charged twice | gemini-4-hydrogen | 2 inline comments, both real |
+
+**Fixtures are proof that the posting path works. They are not precision
+samples** and they are excluded from every number below.
+
+### Real pull requests
+
 | PR | Repo | Model that answered | Files | Findings |
 | --- | --- | --- | --- | --- |
 | #683 | Kalmeron-Two | gemini-4-hydrogen | 1 | 0 |
@@ -102,23 +117,22 @@ projections.
 | #685 | Kalmeron-Two | gemini-4-hydrogen | 5 | 0 |
 | #65 | wanas-store-template | gemini-flash-lite-latest | 1 | 0 |
 | #71 | WANASBRAND | gemini-flash-lite-latest | 4 | 0 |
-| #688 (fixture, planted bugs) | Kalmeron-Two | gemini-4-hydrogen | 1 | 2, both real |
 
-What this says, plainly:
+### Read the zeroes correctly
 
-- **The mechanism works.** On a draft pull request carrying two deliberate money-path
-  defects (a credit deduction with no ledger entry, and a failed wallet read that
-  falls back to a free balance), it posted both as inline comments on the right
-  lines, typed against the repository's own rules, with zero false candidates.
-- **It found nothing on six real pull requests.** Every one of those was a *fix*
-  commit: the defect had already been repaired before the bot saw the diff. That is
-  the correct answer for those diffs, and it is also not evidence of recall.
+- **Some pull requests are never reviewed at all.** Tests, docs, lockfiles,
+  generated files and binaries are excluded by design, so a PR that only touches
+  those gets no review and no comment. A zero there is not a review result. Two
+  real PRs in this period were exactly that case (#754 a test file, #755 a README).
+- **Every other real PR above is a fix commit.** The defect had already been
+  repaired before the bot saw the diff, so zero is the correct answer for that
+  diff. Correct, and not evidence of recall.
 - **gemini-flash-lite-latest returned zero findings on two real pull requests.**
   Recorded because anyone reusing this should know the cheap model is quiet.
-- **No precision figure yet.** Precision needs findings, and there are none from a
-  real pull request so far. What is proven is the verification gate (a quoted line
-  that is not in the file, or a line the PR did not add, is discarded) and the
-  absence of noise on clean diffs.
+- **No precision figure yet.** Precision needs findings from a real pull request,
+  and there are none so far. What is proven is the verification gate (a quoted
+  line that is not in the file, or a line the PR did not add, is discarded), the
+  absence of noise on clean diffs, and that a real finding does reach the PR.
 
 ## Known limits
 
