@@ -30,7 +30,11 @@ const ENV_MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || '').split(',').map(
 const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 const MODELS = [...new Set([...ENV_MODELS, ...FALLBACK_MODELS])];
 const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 8);
+const MAX_CALLS_PER_PR = Number(env.MAX_CALLS_PER_PR || 4);
+const TWO_PASS = env.TWO_PASS !== '0';
+const LINE_SLACK = Number(env.LINE_SLACK || 5);
 let modelCalls = 0;
+let prCalls = 0;
 let MODEL = MODELS[0];
 const MAX_FILES = Number(env.MAX_FILES || 5);
 const MAX_COMMENTS = Number(env.MAX_COMMENTS || 5);
@@ -47,6 +51,10 @@ const FAILURE_TYPES = [
   'MONEY_PATH_BUG',
   'DATA_LOSS',
   'SECRET_EXPOSURE',
+  'ERROR_INFO_LEAK',
+  'INPUT_VALIDATION_MISSING',
+  'TRUSTED_CLIENT_HEADER',
+  'MISSING_OBSERVABILITY',
   'OTHER_LOGIC',
 ];
 
@@ -112,7 +120,7 @@ function buildPrompt(files, meta) {
   const parts = files.map((f) => `\n=== FILE ${f.filename} (${f.status}, +${f.additions}/-${f.deletions}) ===\n${f.text}\n`);
   let body = parts.join('');
   if (body.length > MAX_PROMPT_CHARS) body = body.slice(0, MAX_PROMPT_CHARS) + '\n[truncated]';
-  return `You are a senior engineer reviewing a pull request in ${meta.repo}. The owner has no other reviewer: CI, CodeQL, gitleaks and Dependabot already run on every PR. Your job is the class of defect those tools cannot see: logic that loses money or data, missing ledger/idempotency records, auth that can be bypassed, silent fallbacks that turn a failure into a wrong success, races.
+  return `You are a senior engineer reviewing a pull request in ${meta.repo}. The owner has no other reviewer: CI, CodeQL, gitleaks and Dependabot already run on every PR. Your job is the class of defect those tools cannot see: logic that loses money or data, missing ledger/idempotency records, auth that can be bypassed, silent fallbacks that turn a failure into a wrong success, races, an internal error message or provider detail that reaches the client, a decision that trusts a value the client supplies, a numeric or body input with no floor, ceiling or validation, and a failure path that leaves nothing to find it by.
 
 Repository rules (written from real incidents; a finding that matches one is high value):
 ${meta.rules || '(none yet)'}
@@ -142,8 +150,61 @@ Hard rules:
 - Report only defects introduced or exposed by this pull request. Not style, naming, formatting, missing tests, missing docs, "consider", or anything a linter or CodeQL would flag.
 - "line" must be a line this pull request adds. If the defect is elsewhere, do not report it.
 - "evidence" is checked by a script against the file text; if it does not match exactly, the finding is discarded.
-- If the defect is only possible because of something you cannot see in these files, do not report it.
-- Most pull requests have no defect of this class. Returning [] is the correct answer most of the time.`;
+- If a guard might exist outside these files (middleware, a router schema, a gateway, a caller), still report the defect at confidence 3 and name in "why_not_false_positive" the external guard that would neutralize it. Do not stay silent because the file is not in front of you.
+- Work through every changed block against every failure type before you answer. Return [] only after that pass found no credible defect.`;
+}
+
+// Pass 1 (recall): the same prompt with the silence pressure lifted for this call.
+// A later pass refutes what it can, so a suspicion is allowed to be wrong here.
+function detectorPrompt(files, meta) {
+  return buildPrompt(files, meta) + `
+
+OVERRIDE for this call: report every defect you suspect, at confidence 2 or higher, including ones a guard outside these files might already prevent. Do not withhold a suspicion because you cannot see the rest of the codebase. "why_not_false_positive" may be left empty in this call. A separate verification call will try to refute each item, and only the ones that survive are published.`;
+}
+
+// Pass 2 (precision): the only job is to refute. It cannot add new findings.
+function verifierPrompt(files, candidates, meta) {
+  const body = files.map((f) => `\n=== FILE ${f.filename} ===\n${f.text}\n`).join('');
+  const list = JSON.stringify(candidates.map((c, i) => ({ index: i, file: c.file, line: c.line, title: c.title, claim: c.body, evidence: c.evidence })), null, 1);
+  return `You are verifying candidate defects that another reviewer raised on a pull request in ${meta.repo}. Your only job is to refute them.
+
+Candidates:
+${list}
+
+Files (each line is "<line number><TAB><code>"):
+${body}
+
+Refute a candidate when: the claim contradicts the code shown, a guard visible in these files prevents it, the line is not part of the change, or the described consequence cannot happen.
+Do not refute a candidate only because the guard might live in a file you cannot see. If that is your only doubt, return "survives" and name the guard that would have to exist.
+
+Return ONLY a JSON array, one item per candidate, same order:
+{ "index": <number>, "verdict": "refuted" | "survives", "reason": "<one sentence: what refutes it, or why it stands>" }`;
+}
+
+// A finding may sit within a few lines of an added line: an omission defect is a
+// line that should have been added next to the change, not the change itself.
+function nearAdded(f, line) {
+  if (f.added.has(line)) return true;
+  for (let d = 1; d <= LINE_SLACK; d++) if (f.added.has(line - d) || f.added.has(line + d)) return true;
+  return false;
+}
+
+// One review: detect, then (when TWO_PASS=1) refute. Returns the candidate list
+// and whether the answer could be read at all.
+async function analyse(files, meta) {
+  const first = parseFindings(await gemini(TWO_PASS ? detectorPrompt(files, meta) : buildPrompt(files, meta)));
+  if (!TWO_PASS || !first.ok || !first.items.length) return { parsed: first, candidates: first.items, verified: [] };
+  const second = parseFindings(await gemini(verifierPrompt(files, first.items, meta)));
+  if (!second.ok) return { parsed: first, candidates: first.items, verified: [], verifierFailed: true };
+  const verdicts = new Map(second.items.map((v) => [Number(v.index), v]));
+  const survivors = [];
+  for (let i = 0; i < first.items.length; i++) {
+    const v = verdicts.get(i);
+    if (!v || String(v.verdict) !== 'survives') continue;
+    const c = first.items[i];
+    survivors.push({ ...c, why_not_false_positive: c.why_not_false_positive || String(v.reason || 'survived verification'), confidence: Math.max(3, Number(c.confidence) || 3) });
+  }
+  return { parsed: first, candidates: first.items, verified: survivors, verifierVerdicts: verdicts.size };
 }
 
 async function gh(path, init = {}) {
@@ -187,7 +248,7 @@ export function verify(items, files) {
     const line = Number(it.line);
     const ev = norm(it.evidence);
     const why = !f ? 'file-not-changed'
-      : !f.added.has(line) ? 'line-not-added'
+      : !nearAdded(f, line) ? 'line-not-added'
       : !ev ? 'no-evidence'
       : !norm(f.content).includes(ev) ? 'evidence-not-in-file'
       : !FAILURE_TYPES.includes(String(it.failure_type)) ? 'failure-type'
@@ -230,7 +291,9 @@ async function callModel(model, text) {
     // A hard ceiling on requests per run: the free tier is small and a retry storm
     // spends the whole day's quota in one PR.
     if (modelCalls >= MAX_MODEL_CALLS) throw new Error(`${model} -> skipped: attempt budget (${MAX_MODEL_CALLS}) reached`);
+    if (prCalls >= MAX_CALLS_PER_PR) throw new Error(`${model} -> skipped: per-PR budget (${MAX_CALLS_PER_PR}) reached`);
     modelCalls++;
+    prCalls++;
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), 90000);
     let res;
@@ -311,6 +374,7 @@ async function bench() {
   const prs = (env.BENCH_PRS || '').split(',').map((x) => Number(x.trim())).filter(Boolean);
   const out = [];
   for (const pr of prs) {
+    prCalls = 0;
     let pull, changed;
     try {
       pull = await gh(`/repos/${repo}/pulls/${pr}`);
@@ -331,38 +395,55 @@ async function bench() {
         files.push({ filename: f.filename, status: 'modified', additions: removed.size, deletions: 0, content, added: removed, text: numbered(content) });
       } catch { /* file gone at base */ }
     }
-    if (!files.length) { out.push({ pr, title: pull.title, files: 0, findings: [] }); continue; }
+    if (!files.length) {
+      out.push({ pr, title: pull.title, status: 'not-reviewed', reason: 'no-files', files: 0, findings: [] });
+      continue;
+    }
     let rules = '';
     try {
       const r = await gh(`/repos/${repo}/contents/.review/rules.md?ref=${base}`);
       rules = Buffer.from(r.content, 'base64').toString('utf8').slice(0, 6000);
     } catch { rules = ''; }
     const meta = { repo, title: pull.title, body: '', rules, rulesPath: rules ? '.review/rules.md' : null };
-    const text = buildPrompt(files, meta);
-    let raw;
-    try { raw = await gemini(text); } catch (e) {
-      out.push({ pr, title: pull.title, files: files.length, error: String(e.message).slice(0, 200) });
+    let r;
+    try { r = await analyse(files, meta); } catch (e) {
+      const msg = String(e.message).slice(0, 200);
+      if (/attempt budget/.test(msg)) {
+        // One heavy pull request must not hide the rest of the benchmark.
+        out.push({ pr, title: pull.title, status: 'not-reviewed', reason: 'call-budget', files: files.length, error: msg });
+        continue;
+      }
+      out.push({ pr, title: pull.title, status: 'not-reviewed', reason: 'model-failed', files: files.length, error: msg });
       break; // quota or outage: stop the whole benchmark rather than burn the day
     }
-    const parsed = parseFindings(raw);
-    const v = verify(parsed.items, files);
-    out.push({
+    const items = TWO_PASS ? (r.verified || []) : r.candidates;
+    const v = verify(items, files);
+    const row = {
       pr,
       title: pull.title,
+      status: r.parsed.ok ? 'reviewed' : 'not-reviewed',
+      reason: r.parsed.ok ? undefined : 'unreadable-answer',
       fix_files: changed.length,
       reviewed: files.map((f) => f.filename),
       model: MODEL,
+      two_pass: TWO_PASS || undefined,
+      candidates: r.candidates.length,
+      verifier_failed: r.verifierFailed || undefined,
       findings: v.kept.map((k) => ({ file: k.file, line: k.line, type: k.failure_type, title: k.title })),
       dropped: v.dropped.length,
-      parsed: parsed.ok,
-    });
+      parsed: r.parsed.ok,
+    };
+    if (!r.parsed.ok) row.raw = String(r.parsed.reason || 'unparsable');
+    out.push(row);
   }
   const summary = JSON.stringify(out, null, 2);
   console.log(summary);
   if (env.GITHUB_STEP_SUMMARY) {
     const fs = await import('node:fs');
     const total = out.reduce((n, o) => n + (o.findings ? o.findings.length : 0), 0);
-    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### Recall benchmark\nPRs: ${out.length}, findings: ${total}\n\n\`\`\`json\n${summary.slice(0, 60000)}\n\`\`\`\n`);
+    const reviewed = out.filter((o) => o.status === 'reviewed').length;
+    const missed = out.filter((o) => o.status !== 'reviewed').map((o) => `#${o.pr} (${o.reason || 'error'})`);
+    fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### Recall benchmark\nPRs attempted: ${out.length} · reviewed: ${reviewed} · NOT reviewed: ${missed.length}${missed.length ? ' — ' + missed.join(', ') : ''} · findings: ${total}\n\n\`\`\`json\n${summary.slice(0, 60000)}\n\`\`\`\n`);
   }
 }
 
@@ -374,9 +455,10 @@ async function main() {
     const files = [{ filename: 'a.ts', content: 'x\nnew one\nnew two\ny', added: new Set(added) }];
     const good = { file: 'a.ts', line: 3, severity: 'critical', failure_type: 'MONEY_PATH_BUG', title: 't', body: 'b', evidence: 'new two', why_not_false_positive: 'w', confidence: 4 };
     const badEv = { ...good, evidence: 'not there' };
-    const badLine = { ...good, line: 1 };
-    const v = verify([good, badEv, badLine], files);
-    const out = { added, kept: v.kept.length, dropped: v.dropped.map((d) => d.why), ok: JSON.stringify(added) === '[2,3]' && v.kept.length === 1 };
+    const badLine = { ...good, line: 40 };
+    const nearLine = { ...good, line: 4 };
+    const v = verify([good, badEv, badLine, nearLine], files);
+    const out = { added, kept: v.kept.length, dropped: v.dropped.map((d) => d.why), ok: JSON.stringify(added) === '[2,3]' && v.kept.length === 2 && v.dropped.length === 2 && v.dropped.some((d) => d.why === 'line-not-added') };
     console.log(JSON.stringify(out, null, 2));
     if (!out.ok) process.exit(1);
     return;
@@ -411,7 +493,15 @@ async function main() {
     }
   }
 
-  if (!files.length) { console.log('no reviewable code files in this diff'); return; }
+  if (!files.length) {
+    console.log('no reviewable code files in this diff');
+    console.log('::warning title=AI review not run::No reviewable code files in this diff (tests, docs, lockfiles and generated files are excluded by design), so this pull request was NOT reviewed. This is not a clean review.');
+    if (env.GITHUB_STEP_SUMMARY) {
+      const fs = await import('node:fs');
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, '### AI review not run\nNo reviewable code files in this diff, so this pull request was **not** reviewed. Not a clean review.\n');
+    }
+    return;
+  }
 
   const meta = { repo, title: pull.title, body: pull.body || '', rules, rulesPath: rules ? '.review/rules.md' : null };
   const text = buildPrompt(files, meta);
@@ -419,8 +509,8 @@ async function main() {
 
   if (DRY_RUN) { console.log(text.slice(0, 3000)); return; }
 
-  let raw;
-  try { raw = await gemini(text); }
+  let analysis;
+  try { analysis = await analyse(files, meta); }
   catch (e) {
     // A review that could not run is not a defect in the pull request. The job
     // must stay green so a red check never blocks a merge; the log and the step
@@ -435,9 +525,19 @@ async function main() {
     return;
   }
 
-  const parsed = parseFindings(raw);
-  if (!parsed.ok) console.log(`unparsable output: ${parsed.reason}`);
-  const { kept, dropped } = verify(parsed.items, files);
+  const parsed = analysis.parsed;
+  if (!parsed.ok) {
+    console.log(`unparsable output: ${parsed.reason}`);
+    console.log('::warning title=AI review unreadable::The model answered in a form this script could not read, so this pull request was NOT reviewed. This is not a clean review.');
+    if (env.GITHUB_STEP_SUMMARY) {
+      const fs = await import('node:fs');
+      fs.appendFileSync(env.GITHUB_STEP_SUMMARY, `### AI review not run\nThe model answer could not be read (${parsed.reason}), so this pull request was **not** reviewed. Not a clean review.\n`);
+    }
+    return;
+  }
+  if (analysis.verifierFailed) console.log('verifier answer unreadable; falling back to the detector pass');
+  const items = TWO_PASS && !analysis.verifierFailed ? (analysis.verified || []) : analysis.candidates;
+  const { kept, dropped } = verify(items, files);
   const final = kept.slice(0, MAX_COMMENTS);
   const stats = { files: files.length, dropped: dropped.length };
   const body = reviewBody(final, meta, stats);
