@@ -89,3 +89,49 @@ SELFTEST=1 node review.mjs
 ```
 
 Checks the diff line mapping and the verification gate without any network call.
+
+## What we measured (15–16 December 2026)
+
+Real numbers from running this on the repositories it is meant to review. No
+projections.
+
+| PR | Repo | Model that answered | Files | Findings |
+| --- | --- | --- | --- | --- |
+| #683 | Kalmeron-Two | gemini-4-hydrogen | 1 | 0 |
+| #687 | Kalmeron-Two | gemini-4-hydrogen | 1 | 0 |
+| #685 | Kalmeron-Two | gemini-4-hydrogen | 5 | 0 |
+| #65 | wanas-store-template | gemini-flash-lite-latest | 1 | 0 |
+| #71 | WANASBRAND | gemini-flash-lite-latest | 4 | 0 |
+| #688 (fixture, planted bugs) | Kalmeron-Two | gemini-4-hydrogen | 1 | 2, both real |
+
+What this says, plainly:
+
+- **The mechanism works.** On a draft pull request carrying two deliberate money-path
+  defects (a credit deduction with no ledger entry, and a failed wallet read that
+  falls back to a free balance), it posted both as inline comments on the right
+  lines, typed against the repository's own rules, with zero false candidates.
+- **It found nothing on six real pull requests.** Every one of those was a *fix*
+  commit: the defect had already been repaired before the bot saw the diff. That is
+  the correct answer for those diffs, and it is also not evidence of recall.
+- **gemini-flash-lite-latest returned zero findings on two real pull requests.**
+  Recorded because anyone reusing this should know the cheap model is quiet.
+- **No precision figure yet.** Precision needs findings, and there are none from a
+  real pull request so far. What is proven is the verification gate (a quoted line
+  that is not in the file, or a line the PR did not add, is discarded) and the
+  absence of noise on clean diffs.
+
+## Known limits
+
+- **Private repositories have a shared, small Actions budget.** On GitHub Free the
+  included compute is about $12/month for private repositories, shared with every
+  other workflow in the repo. Running this on a private repository competes with
+  its CI, and once the allowance is spent GitHub refuses to start the job at all.
+  Public repositories are free and unlimited.
+- **The free Gemini tier is small and busy.** `gemini-4-hydrogen` allows 20 requests
+  per day and returns 503 under load. The run cap (`MAX_MODEL_CALLS`) exists so a
+  retry storm cannot spend the day's quota on one pull request.
+- **It reviews what it can see.** Files are capped, tests and docs are skipped, and
+  a defect that only shows across files it did not read will be missed.
+- **A skipped review is not a clean review.** The job stays green on purpose so it
+  can never block a merge, so the step summary is the only place that says the diff
+  was not checked. Read it.
