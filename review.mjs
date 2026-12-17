@@ -32,6 +32,11 @@ const MODELS = [...new Set([...ENV_MODELS, ...FALLBACK_MODELS])];
 const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 8);
 const MAX_CALLS_PER_PR = Number(env.MAX_CALLS_PER_PR || 4);
 const TWO_PASS = env.TWO_PASS !== '0';
+// Full context = the caller files that import the changed module. Off by default:
+// it is the one change that alters what the live reviewers send.
+const FULL_CONTEXT = env.FULL_CONTEXT === '1';
+const MAX_CALLERS = Number(env.MAX_CALLERS || 2);
+const MAX_CALLER_CHARS = Number(env.MAX_CALLER_CHARS || 8000);
 const LINE_SLACK = Number(env.LINE_SLACK || 5);
 let modelCalls = 0;
 let prCalls = 0;
@@ -116,8 +121,9 @@ export function numbered(content) {
   return String(content).split('\n').map((l, i) => `${i + 1}\t${l}`).join('\n');
 }
 
-function buildPrompt(files, meta) {
+function buildPrompt(files, meta, context = []) {
   const parts = files.map((f) => `\n=== FILE ${f.filename} (${f.status}, +${f.additions}/-${f.deletions}) ===\n${f.text}\n`);
+  for (const c of context) parts.push(`\n=== CALLER ${c.filename} (not changed by this pull request; it imports the changed code) ===\n${c.text}\n`);
   let body = parts.join('');
   if (body.length > MAX_PROMPT_CHARS) body = body.slice(0, MAX_PROMPT_CHARS) + '\n[truncated]';
   return `You are a senior engineer reviewing a pull request in ${meta.repo}. The owner has no other reviewer: CI, CodeQL, gitleaks and Dependabot already run on every PR. Your job is the class of defect those tools cannot see: logic that loses money or data, missing ledger/idempotency records, auth that can be bypassed, silent fallbacks that turn a failure into a wrong success, races, an internal error message or provider detail that reaches the client, a decision that trusts a value the client supplies, a numeric or body input with no floor, ceiling or validation, and a failure path that leaves nothing to find it by.
@@ -156,8 +162,8 @@ Hard rules:
 
 // Pass 1 (recall): the same prompt with the silence pressure lifted for this call.
 // A later pass refutes what it can, so a suspicion is allowed to be wrong here.
-function detectorPrompt(files, meta) {
-  return buildPrompt(files, meta) + `
+function detectorPrompt(files, meta, context = []) {
+  return buildPrompt(files, meta, context) + `
 
 OVERRIDE for this call: report every defect you suspect, at confidence 2 or higher, including ones a guard outside these files might already prevent. Do not withhold a suspicion because you cannot see the rest of the codebase. "why_not_false_positive" may be left empty in this call. A separate verification call will try to refute each item, and only the ones that survive are published.`;
 }
@@ -191,8 +197,8 @@ function nearAdded(f, line) {
 
 // One review: detect, then (when TWO_PASS=1) refute. Returns the candidate list
 // and whether the answer could be read at all.
-async function analyse(files, meta) {
-  const first = parseFindings(await gemini(TWO_PASS ? detectorPrompt(files, meta) : buildPrompt(files, meta)));
+async function analyse(files, meta, context = []) {
+  const first = parseFindings(await gemini(TWO_PASS ? detectorPrompt(files, meta, context) : buildPrompt(files, meta, context)));
   if (!TWO_PASS || !first.ok || !first.items.length) return { parsed: first, candidates: first.items, verified: [] };
   const second = parseFindings(await gemini(verifierPrompt(files, first.items, meta)));
   if (!second.ok) return { parsed: first, candidates: first.items, verified: [], verifierFailed: true };
@@ -205,6 +211,35 @@ async function analyse(files, meta) {
     survivors.push({ ...c, why_not_false_positive: c.why_not_false_positive || String(v.reason || 'survived verification'), confidence: Math.max(3, Number(c.confidence) || 3) });
   }
   return { parsed: first, candidates: first.items, verified: survivors, verifierVerdicts: verdicts.size };
+}
+
+const isCode = (path) => !SKIP.some((re) => re.test(path));
+
+// The files that import a changed module. A defect like "the rate limiter trusts
+// a header the client sends" is only visible with the caller in front of you, so
+// the caller is sent as context and is never a place to post a finding.
+async function callersFor(repo, files, ref) {
+  const out = [];
+  const seen = new Set(files.map((f) => f.filename));
+  for (const f of files.slice(0, 3)) {
+    if (out.length >= MAX_CALLERS) break;
+    const tail = f.filename.replace(/\.[tj]sx?$/, '').split('/').slice(-2).join('/');
+    try {
+      const r = await gh(`/search/code?q=${encodeURIComponent(`${tail} repo:${repo}`)}&per_page=10`);
+      for (const item of r.items || []) {
+        if (out.length >= MAX_CALLERS) break;
+        if (!item.path || seen.has(item.path) || !isCode(item.path)) continue;
+        if (!/\.[tj]sx?$/.test(item.path)) continue;
+        const c = await gh(`/repos/${repo}/contents/${encodeURI(item.path)}?ref=${ref}`);
+        const content = Buffer.from(c.content, 'base64').toString('utf8').slice(0, MAX_CALLER_CHARS);
+        seen.add(item.path);
+        out.push({ filename: item.path, text: numbered(content) });
+      }
+    } catch (e) {
+      console.log(`caller lookup failed for ${f.filename}: ${String(e.message).slice(0, 100)}`);
+    }
+  }
+  return out;
 }
 
 async function gh(path, init = {}) {
@@ -406,7 +441,8 @@ async function bench() {
     } catch { rules = ''; }
     const meta = { repo, title: pull.title, body: '', rules, rulesPath: rules ? '.review/rules.md' : null };
     let r;
-    try { r = await analyse(files, meta); } catch (e) {
+    const context = FULL_CONTEXT ? await callersFor(repo, files, pull.base.sha) : [];
+    try { r = await analyse(files, meta, context); } catch (e) {
       const msg = String(e.message).slice(0, 200);
       if (/attempt budget/.test(msg)) {
         // One heavy pull request must not hide the rest of the benchmark.
@@ -504,13 +540,15 @@ async function main() {
   }
 
   const meta = { repo, title: pull.title, body: pull.body || '', rules, rulesPath: rules ? '.review/rules.md' : null };
-  const text = buildPrompt(files, meta);
+  const context = FULL_CONTEXT ? await callersFor(repo, files, pull.head.sha) : [];
+  if (FULL_CONTEXT) console.log(`caller context: ${context.map((c) => c.filename).join(', ') || '(none found)'}`);
+  const text = buildPrompt(files, meta, context);
   console.log(`files: ${files.map((f) => f.filename).join(', ')} | prompt chars: ${text.length} | model: ${MODEL}`);
 
   if (DRY_RUN) { console.log(text.slice(0, 3000)); return; }
 
   let analysis;
-  try { analysis = await analyse(files, meta); }
+  try { analysis = await analyse(files, meta, context); }
   catch (e) {
     // A review that could not run is not a defect in the pull request. The job
     // must stay green so a red check never blocks a merge; the log and the step
