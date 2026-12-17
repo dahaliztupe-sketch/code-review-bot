@@ -30,7 +30,7 @@ const ENV_MODELS = (env.GEMINI_MODELS || env.GEMINI_MODEL || '').split(',').map(
 const FALLBACK_MODELS = ['gemini-4-hydrogen', 'gemini-flash-lite-latest', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
 const MODELS = [...new Set([...ENV_MODELS, ...FALLBACK_MODELS])];
 const MAX_MODEL_CALLS = Number(env.MAX_MODEL_CALLS || 8);
-const MAX_CALLS_PER_PR = Number(env.MAX_CALLS_PER_PR || 4);
+const MAX_CALLS_PER_PR = Number(env.MAX_CALLS_PER_PR || 6);
 const TWO_PASS = env.TWO_PASS !== '0';
 // Full context = the caller files that import the changed module. Off by default:
 // it is the one change that alters what the live reviewers send.
@@ -354,7 +354,14 @@ async function callModel(model, text) {
       return (j?.candidates?.[0]?.content?.parts || []).map((p) => p.text || '').join('');
     }
     last = `${res.status} ${body.slice(0, 160)}`;
-    const retryable = res.status === 503 || res.status === 500 || res.status === 429;
+    // 503 means this model is busy, not that the request was wrong: hand the
+    // review to the next model now instead of spending the per-PR budget on
+    // retries of a model that is already saying no.
+    if (res.status === 503) {
+      console.log(`${model}: 503, moving to the next model`);
+      break;
+    }
+    const retryable = res.status === 500 || res.status === 429;
     if (!retryable) break;
     if (res.status === 429 && attempt >= 1) break;
     if (attempt === delays.length) break;
