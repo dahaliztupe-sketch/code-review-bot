@@ -160,7 +160,7 @@ lines of the change).
 
 On all 15 pull requests: the old prompt found **0**, the new one found **2**
 of the real defects, plus one finding on a different real issue and one false
-positive. Recall went from 0% to 14%; precision cost one false positive.
+positive. Recall went from 0% to 13% (2 of 15); precision cost one false positive.
 
 The larger finding was in the measurement, not the prompt. Given only the changed
 file at its base revision, this bot's own benchmark harness reported `files: 0` on
