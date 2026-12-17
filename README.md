@@ -156,9 +156,9 @@ lines of the change).
 | 757 | a delegation charged once instead of per agent | `[]` | 1 finding on a different issue (a refund anomaly still settles the turn) |
 | 751 | an unbounded action request that answers with the provider's message | `[]` | 1 false positive (`JSON.stringify` cannot throw on `JSON.parse` output) |
 | 753, 749, 752, 750, 747, 743, 742, 741, 739, 733 | a provider message reaching the client, unbounded query parameters, a wrong price cap | `[]` | `[]` |
-| 744 | a 500 that answers the exception's message | not measured | not measured |
+| 744 | a 500 that answers the exception's message | `[]` | `[]` |
 
-On 14 measurable pull requests: the old prompt found **0**, the new one found **2**
+On all 15 pull requests: the old prompt found **0**, the new one found **2**
 of the real defects, plus one finding on a different real issue and one false
 positive. Recall went from 0% to 14%; precision cost one false positive.
 
