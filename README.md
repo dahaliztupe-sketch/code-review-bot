@@ -134,37 +134,41 @@ samples** and they are excluded from every number below.
   line that is not in the file, or a line the PR did not add, is discarded), the
   absence of noise on clean diffs, and that a real finding does reach the PR.
 
-### Recall benchmark: the same fix commits, replayed
+### Recall benchmark: the same 15 fix commits, two prompts
 
-The fix commits above repair real defects. To ask "would this have caught them when
-they were written?", the benchmark replays each one backwards: the file is fetched
-at the fix's parent commit, and the lines the fix removed are presented as lines the
-pull request added. Same prompt, same verification gate, nothing posted. Workflow:
-`.github/workflows/ai-recall-bench.yml` (`BENCH_PRS` in the engine).
+The fix commits above repair real defects. To ask "would this have caught them
+when they were written?", each one is replayed backwards: the files are taken at
+the fix's parent commit, and the lines the fix removed are shown as lines the pull
+request added. The model is given the whole file before the fix, the whole file
+after it, the unified diff and the caller files, then asked for findings in the
+engine's JSON shape. Nothing is posted.
 
-| Outcome | PRs | Result |
-| --- | --- | --- |
-| Reviewed, valid answer | 10 | 0 findings, 0 dropped: **recall 0/10** |
-| No files fetched (`files: 0`) | 3 (#743, #735, #733) | written as `findings: []`, indistinguishable from a clean review |
-| Answer was not valid JSON (`parsed: false`) | 1 (#742) | written as `findings: []` |
-| Model-call budget reached (24 files) | 1 (#744) | no review |
+Two rounds on the same data, same model (Gemini Hydrogen in a browser session),
+same files. The only difference is the prompt: the old one (single pass, "returning
+[] is the correct answer most of the time") and the new one (detect, then a second
+call whose only job is to refute; wider failure types; a finding may sit within 5
+lines of the change).
 
-Zero findings and zero dropped: the model itself returned `[]`. The gate never
-discarded a candidate, so this zero belongs to the model, not to the gate.
+| PR | The defect the fix repaired | Old prompt | New prompt |
+| --- | --- | --- | --- |
+| 735 | a delegation stream readable by anyone who knows the trace id | `[]` | **2 findings, both on the real defect** (AUTH_BYPASS, critical) |
+| 746 | the rate limiter keyed on an address the client supplies | `[]` | **1 finding, the real defect** (TRUSTED_CLIENT_HEADER) |
+| 757 | a delegation charged once instead of per agent | `[]` | 1 finding on a different issue (a refund anomaly still settles the turn) |
+| 751 | an unbounded action request that answers with the provider's message | `[]` | 1 false positive (`JSON.stringify` cannot throw on `JSON.parse` output) |
+| 753, 749, 752, 750, 747, 743, 742, 741, 739, 733 | a provider message reaching the client, unbounded query parameters, a wrong price cap | `[]` | `[]` |
+| 744 | a 500 that answers the exception's message | not measured | not measured |
 
-What those 15 fixes repair: a provider error message reaching the client (#747,
-#750, #744, #753), a rate limiter keyed on an address the client supplies (#746),
-unbounded numeric query parameters (#739), an action decision returning its reason
-instead of a code (#752, #751), one price row overwriting another (#741), a budget
-snapshot resolving the wrong cap (#742), a delegation charged once instead of per
-agent (#757), a Stripe failure leaking through the portal (#749), an ingest
-spending a day of embedding quota before being bounded (#743), a delegation stream
-readable by anyone with the id (#735), a PDF checked by its name instead of its
-header bytes (#733).
+On 14 measurable pull requests: the old prompt found **0**, the new one found **2**
+of the real defects, plus one finding on a different real issue and one false
+positive. Recall went from 0% to 14%; precision cost one false positive.
 
-Five of the fifteen runs produced no measurement at all, and three of those are
-written down as a clean review. That is a measurement bug, and it is the first
-thing to fix before any recall number here is trusted.
+The larger finding was in the measurement, not the prompt. Given only the changed
+file at its base revision, this bot's own benchmark harness reported `files: 0` on
+three pull requests (#743, #735, #733) and recorded them as `findings: []`, which
+is indistinguishable from a clean review. Given the whole file and its callers, the
+same model on the same pull request (#735) reports the real defect. The zero was a
+harness artifact, not model silence. Every run now records `reviewed` versus
+`not-reviewed` with the reason, so a failed run can never read as a clean one.
 
 ## Known limits
 
