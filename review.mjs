@@ -397,7 +397,7 @@ async function gemini(text) {
 function reviewBody(kept, meta, stats) {
   const head = `### AI review · ${MODEL}`;
   if (!kept.length) {
-    return `${head}\nNo verified finding in this diff (${stats.files} files reviewed, ${stats.dropped} candidate(s) discarded).`;
+    return `${head}\nNo verified finding in this diff (${stats.files} files reviewed, ${stats.callers} caller file(s) as context, ${stats.dropped} candidate(s) discarded).`;
   }
   const lines = kept.map((k) => `- **${k.severity}** \`${k.file}:${k.line}\` · ${k.failure_type} — ${k.title}`);
   return `${head}\n${kept.length} verified finding(s). ${stats.dropped} candidate(s) discarded by verification (evidence not in file, line not added, no counter-argument).\n\n${lines.join('\n')}\n\n_Rules: ${meta.rulesPath || 'none'}. Verification is literal: the quoted evidence must exist in the file and the line must be added by this PR._`;
@@ -577,7 +577,7 @@ async function main() {
   const items = TWO_PASS && !analysis.verifierFailed ? (analysis.verified || []) : analysis.candidates;
   const { kept, dropped } = verify(items, files);
   const final = kept.slice(0, MAX_COMMENTS);
-  const stats = { files: files.length, dropped: dropped.length };
+  const stats = { files: files.length, dropped: dropped.length, callers: context.length };
   const body = reviewBody(final, meta, stats);
   console.log(body);
 
