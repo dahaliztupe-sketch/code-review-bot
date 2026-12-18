@@ -170,6 +170,12 @@ same model on the same pull request (#735) reports the real defect. The zero was
 harness artifact, not model silence. Every run now records `reviewed` versus
 `not-reviewed` with the reason, so a failed run can never read as a clean one.
 
+- **Context files are off.** The reviewer can send the modules a changed file
+  imports, but the two ways to find them are both closed to an Actions token on
+  this repository: the code-search endpoint answers `429`, and `/git/trees` answers
+  `404` (the same request succeeds without a token). `FULL_CONTEXT` therefore stays
+  off, and the reviewer sends the changed files only.
+
 ## Known limits
 
 - **Private repositories have a shared, small Actions budget.** On GitHub Free the
