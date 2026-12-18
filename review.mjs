@@ -221,55 +221,27 @@ const callerErrors = [];
 // The files that import a changed module. A defect like "the rate limiter trusts
 // a header the client sends" is only visible with the caller in front of you, so
 // the caller is sent as context and is never a place to post a finding.
-// Path helpers, so no import is needed.
-function joinPath(dir, spec) {
-  const parts = (dir ? dir.split('/') : []).concat(spec.split('/'));
-  const out = [];
-  for (const part of parts) {
-    if (!part || part === '.') continue;
-    if (part === '..') out.pop();
-    else out.push(part);
-  }
-  return out.join('/');
-}
-
-// Context files for the diff, without the search API: it answers 429 to an
-// Actions token. One recursive tree, then the local imports of each changed file
-// are resolved against it and those modules are sent along.
 async function callersFor(repo, files, ref) {
   const out = [];
   const seen = new Set(files.map((f) => f.filename));
-  let tree;
-  try {
-    tree = await gh(`/git/trees/${ref}?recursive=1`);
-  } catch (e) {
-    const why = String(e.message).slice(0, 120);
-    callerErrors.push(`tree: ${why}`);
-    console.log(`tree lookup failed: ${why}`);
-    return out;
-  }
-  const all = new Set((tree.tree || []).filter((t) => t.type === 'blob' && t.path).map((t) => t.path));
-  const wanted = [];
-  for (const f of files) {
-    const body = f.content || '';
-    const specs = [...body.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]).filter((x) => x.startsWith('.') || x.startsWith('@/'));
-    for (const spec of specs) {
-      const base = spec.startsWith('@/')
-        ? spec.slice(2)
-        : joinPath(f.filename.split('/').slice(0, -1).join('/'), spec);
-      for (const ext of ['', '.ts', '.tsx', '/index.ts', '/index.tsx']) {
-        const candidate = base + ext;
-        if (all.has(candidate) && !seen.has(candidate) && !wanted.includes(candidate)) { wanted.push(candidate); break; }
-      }
-    }
-  }
-  for (const path of wanted.slice(0, MAX_CALLERS)) {
+  for (const f of files.slice(0, 3)) {
+    if (out.length >= MAX_CALLERS) break;
+    const tail = f.filename.replace(/\.[tj]sx?$/, '').split('/').slice(-2).join('/');
     try {
-      const c = await gh(`/repos/${repo}/contents/${encodeURI(path)}?ref=${ref}`);
-      const text = Buffer.from(c.content, 'base64').toString('utf8');
-      out.push({ filename: path, text: numbered(text.slice(0, MAX_CALLER_CHARS)) });
+      const r = await gh(`/search/code?q=${encodeURIComponent(`${tail} repo:${repo}`)}&per_page=10`);
+      for (const item of r.items || []) {
+        if (out.length >= MAX_CALLERS) break;
+        if (!item.path || seen.has(item.path) || !isCode(item.path)) continue;
+        if (!/\.[tj]sx?$/.test(item.path)) continue;
+        const c = await gh(`/repos/${repo}/contents/${encodeURI(item.path)}?ref=${ref}`);
+        const content = Buffer.from(c.content, 'base64').toString('utf8').slice(0, MAX_CALLER_CHARS);
+        seen.add(item.path);
+        out.push({ filename: item.path, text: numbered(content) });
+      }
     } catch (e) {
-      callerErrors.push(`${path}: ${String(e.message).slice(0, 100)}`);
+      const why = String(e.message).slice(0, 120);
+      callerErrors.push(`${f.filename}: ${why}`);
+      console.log(`caller lookup failed for ${f.filename}: ${why}`);
     }
   }
   return out;
