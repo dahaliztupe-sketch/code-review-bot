@@ -13,8 +13,8 @@ itself. There is no other reviewer on these repos. This bot is that reviewer.
 
 ## What it does
 
-1. On `pull_request` (opened / ready_for_review) or on demand, it reads the
-   changed files of the PR at the head commit.
+1. On demand (and on `pull_request` in repositories with Actions allowance), it
+   reads the changed files of the PR at the head commit.
 2. It picks up to 5 files, ranked by risk (billing, auth, webhook, DB first) and
    skips lockfiles, generated code, tests and docs.
 3. It sends the **full text** of those files, line-numbered, to Gemini with the
@@ -74,6 +74,10 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-4-hydrogen' }}
 ```
+
+On a private repository, keep `workflow_dispatch` only and drop the `pull_request`
+trigger: the shared allowance means an automatic review can spend the repo's CI
+budget and, once it is gone, the job never starts.
 
 ## Rules, not prompts
 
@@ -183,6 +187,8 @@ harness artifact, not model silence. Every run now records `reviewed` versus
   other workflow in the repo. Running this on a private repository competes with
   its CI, and once the allowance is spent GitHub refuses to start the job at all.
   Public repositories are free and unlimited.
+- **This workflow has never posted a review on a private repo with an exhausted
+  Actions allowance.** Check the last runs before trusting it.
 - **The free Gemini tier is small and busy.** `gemini-4-hydrogen` allows 20 requests
   per day and returns 503 under load. The run cap (`MAX_MODEL_CALLS`) exists so a
   retry storm cannot spend the day's quota on one pull request.
