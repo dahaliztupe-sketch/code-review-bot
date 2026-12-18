@@ -214,6 +214,9 @@ async function analyse(files, meta, context = []) {
 }
 
 const isCode = (path) => !SKIP.some((re) => re.test(path));
+// Why a caller lookup produced nothing has to be visible in the summary, not
+// buried in a job log nobody opens.
+const callerErrors = [];
 
 // The files that import a changed module. A defect like "the rate limiter trusts
 // a header the client sends" is only visible with the caller in front of you, so
@@ -236,7 +239,9 @@ async function callersFor(repo, files, ref) {
         out.push({ filename: item.path, text: numbered(content) });
       }
     } catch (e) {
-      console.log(`caller lookup failed for ${f.filename}: ${String(e.message).slice(0, 100)}`);
+      const why = String(e.message).slice(0, 120);
+      callerErrors.push(`${f.filename}: ${why}`);
+      console.log(`caller lookup failed for ${f.filename}: ${why}`);
     }
   }
   return out;
@@ -403,11 +408,14 @@ async function gemini(text) {
 
 function reviewBody(kept, meta, stats) {
   const head = `### AI review · ${MODEL}`;
+  const ctxLine = FULL_CONTEXT
+    ? `\n\n_Context: ${stats.callers} caller file(s) sent with the diff${stats.callerErrors && stats.callerErrors.length ? ` (lookup error: ${stats.callerErrors.join(' | ')})` : ''}._`
+    : '';
   if (!kept.length) {
-    return `${head}\nNo verified finding in this diff (${stats.files} files reviewed, ${stats.callers} caller file(s) as context, ${stats.dropped} candidate(s) discarded).`;
+    return `${head}\nNo verified finding in this diff (${stats.files} files reviewed, ${stats.dropped} candidate(s) discarded).${ctxLine}`;
   }
   const lines = kept.map((k) => `- **${k.severity}** \`${k.file}:${k.line}\` · ${k.failure_type} — ${k.title}`);
-  return `${head}\n${kept.length} verified finding(s). ${stats.dropped} candidate(s) discarded by verification (evidence not in file, line not added, no counter-argument).\n\n${lines.join('\n')}\n\n_Rules: ${meta.rulesPath || 'none'}. Verification is literal: the quoted evidence must exist in the file and the line must be added by this PR._`;
+  return `${head}\n${kept.length} verified finding(s). ${stats.dropped} candidate(s) discarded by verification (evidence not in file, line not added, no counter-argument).\n\n${lines.join('\n')}\n\n_Rules: ${meta.rulesPath || 'none'}. Verification is literal: the quoted evidence must exist in the file and the line must be added by this PR._${ctxLine}`;
 }
 
 
@@ -584,7 +592,7 @@ async function main() {
   const items = TWO_PASS && !analysis.verifierFailed ? (analysis.verified || []) : analysis.candidates;
   const { kept, dropped } = verify(items, files);
   const final = kept.slice(0, MAX_COMMENTS);
-  const stats = { files: files.length, dropped: dropped.length, callers: context.length };
+  const stats = { files: files.length, dropped: dropped.length, callers: context.length, callerErrors: callerErrors.slice(0, 2) };
   const body = reviewBody(final, meta, stats);
   console.log(body);
 
