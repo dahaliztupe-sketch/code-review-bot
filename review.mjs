@@ -221,27 +221,68 @@ const callerErrors = [];
 // The files that import a changed module. A defect like "the rate limiter trusts
 // a header the client sends" is only visible with the caller in front of you, so
 // the caller is sent as context and is never a place to post a finding.
+// Path helpers, so no import is needed.
+function joinPath(dir, spec) {
+  const parts = (dir ? dir.split('/') : []).concat(spec.split('/'));
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return out.join('/');
+}
+
+// Context files for the diff, without the search API (it answers 429). One tree
+// request; if the git data endpoints are not reachable for this token, fall back
+// to listing the changed file's own directory once.
 async function callersFor(repo, files, ref) {
   const out = [];
   const seen = new Set(files.map((f) => f.filename));
-  for (const f of files.slice(0, 3)) {
-    if (out.length >= MAX_CALLERS) break;
-    const tail = f.filename.replace(/\.[tj]sx?$/, '').split('/').slice(-2).join('/');
+  const wanted = [];
+  let listing = null;
+  try {
+    const tree = await gh(`/git/trees/${ref}?recursive=1`);
+    listing = (tree.tree || []).filter((t) => t.type === 'blob' && t.path).map((t) => t.path);
+    console.log(`tree: ${listing.length} blobs`);
+  } catch (e) {
+    const why = String(e.message).slice(0, 100);
+    callerErrors.push(`tree: ${why}`);
+    console.log(`tree lookup failed: ${why}`);
+    const dir = files[0] ? files[0].filename.split('/').slice(0, -1).join('/') : '';
+    if (!dir) return out;
     try {
-      const r = await gh(`/search/code?q=${encodeURIComponent(`${tail} repo:${repo}`)}&per_page=10`);
-      for (const item of r.items || []) {
-        if (out.length >= MAX_CALLERS) break;
-        if (!item.path || seen.has(item.path) || !isCode(item.path)) continue;
-        if (!/\.[tj]sx?$/.test(item.path)) continue;
-        const c = await gh(`/repos/${repo}/contents/${encodeURI(item.path)}?ref=${ref}`);
-        const content = Buffer.from(c.content, 'base64').toString('utf8').slice(0, MAX_CALLER_CHARS);
-        seen.add(item.path);
-        out.push({ filename: item.path, text: numbered(content) });
+      const items = await gh(`/repos/${repo}/contents/${encodeURI(dir)}?ref=${ref}`);
+      listing = (Array.isArray(items) ? items : []).filter((i) => i.type === 'file').map((i) => i.path);
+      console.log(`contents listing: ${listing.length} files in ${dir}`);
+    } catch (e2) {
+      const why2 = String(e2.message).slice(0, 100);
+      callerErrors.push(`contents ${dir}: ${why2}`);
+      console.log(`contents lookup failed for ${dir}: ${why2}`);
+      return out;
+    }
+  }
+  const all = new Set(listing);
+  for (const f of files) {
+    const body = f.content || '';
+    const specs = [...body.matchAll(/from\s+['"]([^'"]+)['"]/g)].map((m) => m[1]).filter((x) => x.startsWith('.') || x.startsWith('@/'));
+    for (const spec of specs) {
+      const base = spec.startsWith('@/')
+        ? spec.slice(2)
+        : joinPath(f.filename.split('/').slice(0, -1).join('/'), spec);
+      for (const ext of ['', '.ts', '.tsx', '/index.ts', '/index.tsx']) {
+        const candidate = base + ext;
+        if (all.has(candidate) && !seen.has(candidate) && !wanted.includes(candidate)) { wanted.push(candidate); break; }
       }
+    }
+  }
+  for (const path of wanted.slice(0, MAX_CALLERS)) {
+    try {
+      const c = await gh(`/repos/${repo}/contents/${encodeURI(path)}?ref=${ref}`);
+      const text = Buffer.from(c.content, 'base64').toString('utf8');
+      out.push({ filename: path, text: numbered(text.slice(0, MAX_CALLER_CHARS)) });
     } catch (e) {
-      const why = String(e.message).slice(0, 120);
-      callerErrors.push(`${f.filename}: ${why}`);
-      console.log(`caller lookup failed for ${f.filename}: ${why}`);
+      callerErrors.push(`${path}: ${String(e.message).slice(0, 100)}`);
     }
   }
   return out;
