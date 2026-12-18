@@ -224,38 +224,24 @@ const callerErrors = [];
 async function callersFor(repo, files, ref) {
   const out = [];
   const seen = new Set(files.map((f) => f.filename));
-  // The code-search endpoint allows only a handful of requests a minute, so this
-  // makes one search, retries once if GitHub says 429, and gives up quietly.
-  for (const f of files.slice(0, 1)) {
+  for (const f of files.slice(0, 3)) {
+    if (out.length >= MAX_CALLERS) break;
     const tail = f.filename.replace(/\.[tj]sx?$/, '').split('/').slice(-2).join('/');
-    const query = `/search/code?q=${encodeURIComponent(`${tail} repo:${repo}`)}&per_page=10`;
-    let r = null;
-    for (let attempt = 0; attempt < 2 && !r; attempt++) {
-      try {
-        r = await gh(query);
-      } catch (e) {
-        const why = String(e.message).slice(0, 120);
-        if (/-> 429/.test(why) && attempt === 0) {
-          await sleep(4000);
-          continue;
-        }
-        callerErrors.push(`${f.filename}: ${why}`);
-        console.log(`caller lookup failed for ${f.filename}: ${why}`);
-        return out;
-      }
-    }
-    for (const item of (r && r.items) || []) {
-      if (out.length >= MAX_CALLERS) break;
-      if (!item.path || seen.has(item.path) || !isCode(item.path)) continue;
-      if (!/\.[tj]sx?$/.test(item.path)) continue;
-      try {
+    try {
+      const r = await gh(`/search/code?q=${encodeURIComponent(`${tail} repo:${repo}`)}&per_page=10`);
+      for (const item of r.items || []) {
+        if (out.length >= MAX_CALLERS) break;
+        if (!item.path || seen.has(item.path) || !isCode(item.path)) continue;
+        if (!/\.[tj]sx?$/.test(item.path)) continue;
         const c = await gh(`/repos/${repo}/contents/${encodeURI(item.path)}?ref=${ref}`);
         const content = Buffer.from(c.content, 'base64').toString('utf8').slice(0, MAX_CALLER_CHARS);
         seen.add(item.path);
         out.push({ filename: item.path, text: numbered(content) });
-      } catch (e) {
-        callerErrors.push(`${item.path}: ${String(e.message).slice(0, 100)}`);
       }
+    } catch (e) {
+      const why = String(e.message).slice(0, 120);
+      callerErrors.push(`${f.filename}: ${why}`);
+      console.log(`caller lookup failed for ${f.filename}: ${why}`);
     }
   }
   return out;
